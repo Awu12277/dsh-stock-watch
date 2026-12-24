@@ -9,7 +9,10 @@
  */
 import { pathToFileURL } from "node:url";
 
-const { apply } = await import(pathToFileURL(process.argv[2] ?? "D:/projects/github/dsh-stock-watch/index.js").href);
+const entryUrl = process.argv[2]
+  ? pathToFileURL(process.argv[2]).href
+  : new URL("../index.js", import.meta.url).href;
+const { apply } = await import(entryUrl);
 
 const routes = {};
 const ctx = {
@@ -94,3 +97,49 @@ console.log("[ETF QUOTES] live=" + (etfRow && etfRow.live) + " name=" + (etfRow 
 
 const etfk = JSON.parse((await call("/dsh-stock-watch/kline", "code=sh510300&period=day")).body);
 console.log("[ETF KLINE] candles=" + (etfk.candles ? etfk.candles.length : 0) + " error=" + etfk.error + " last=" + JSON.stringify(etfk.candles && etfk.candles[etfk.candles.length - 1]));
+
+// 美股（东方财富）：搜索 + 行情（含迷你走势）+ 日/周/月 K 线 + 分时 + 非法代码兜底
+for (const uq of ["AAPL", "苹果"]) {
+  const us = JSON.parse((await call("/dsh-stock-watch/stocks", "q=" + encodeURIComponent(uq))).body);
+  const found = us.rows.find((r) => r.code === "usAAPL");
+  console.log("\n[US STOCKS q=" + uq + "] total=" + us.total + " 找到 usAAPL:", !!found, found ? found.name : "");
+}
+const usg = JSON.stringify([{ name: "美股", symbols: [{ code: "usAAPL" }, { code: "usNVDA" }] }]);
+const usq = JSON.parse((await call("/dsh-stock-watch/quotes", "group=0&minutes=1&groups=" + encodeURIComponent(usg))).body);
+console.log("[US QUOTES] live=" + usq.live + " rows=" + (usq.rows ? usq.rows.length : 0));
+for (const r of usq.rows || []) {
+  console.log("  row:", r.code, r.name, "live=" + r.live, "price=" + r.price, "chg=" + r.changePercent + "%", "minutes=" + (r.minutes ? r.minutes.length : 0));
+}
+for (const period of ["day", "week", "month"]) {
+  const usk = JSON.parse((await call("/dsh-stock-watch/kline", "code=usAAPL&period=" + period)).body);
+  console.log("[US KLINE " + period + "] candles=" + (usk.candles ? usk.candles.length : 0) + " error=" + usk.error);
+}
+const usm = JSON.parse((await call("/dsh-stock-watch/minute", "code=usAAPL")).body);
+console.log("[US MINUTE] points=" + (usm.points ? usm.points.length : 0) + " prevClose=" + usm.prevClose + " error=" + usm.error);
+const usBad = JSON.parse((await call("/dsh-stock-watch/kline", "code=usZZZZQQ&period=day")).body);
+console.log("[US BAD TICKER] candles=" + (usBad.candles ? usBad.candles.length : 0) + " error=" + usBad.error);
+
+// 加密货币（OKX 现货）：搜索 + 行情（含迷你走势）+ 日/周/月 K 线 + 分时
+for (const cq of ["btc", "比特币"]) {
+  const cs = JSON.parse((await call("/dsh-stock-watch/stocks", "q=" + encodeURIComponent(cq))).body);
+  const found = cs.rows.find((r) => r.code === "cr:BTC-USDT");
+  console.log("\n[CRYPTO STOCKS q=" + cq + "] total=" + cs.total + " 找到 cr:BTC-USDT:", !!found, found ? found.name : "");
+}
+const cg = JSON.stringify([{
+  name: "加密货币",
+  symbols: [
+    { code: "cr:BTC-USDT", name: "比特币 BTC" },
+    { code: "cr:ETH-USDT", name: "以太坊 ETH" },
+  ],
+}]);
+const crq = JSON.parse((await call("/dsh-stock-watch/quotes", "group=0&minutes=1&groups=" + encodeURIComponent(cg))).body);
+console.log("[CRYPTO QUOTES] live=" + crq.live + " rows=" + (crq.rows ? crq.rows.length : 0));
+for (const r of crq.rows || []) {
+  console.log("  row:", r.code, r.name, "live=" + r.live, "price=" + r.price, "chg=" + (r.changePercent !== undefined ? r.changePercent.toFixed(2) : "") + "%", "minutes=" + (r.minutes ? r.minutes.length : 0));
+}
+for (const period of ["day", "week", "month"]) {
+  const crk = JSON.parse((await call("/dsh-stock-watch/kline", "code=cr:BTC-USDT&period=" + period)).body);
+  console.log("[CRYPTO KLINE " + period + "] candles=" + (crk.candles ? crk.candles.length : 0) + " error=" + crk.error);
+}
+const crm = JSON.parse((await call("/dsh-stock-watch/minute", "code=cr:BTC-USDT")).body);
+console.log("[CRYPTO MINUTE] points=" + (crm.points ? crm.points.length : 0) + " prevClose=" + crm.prevClose + " error=" + crm.error);

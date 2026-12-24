@@ -157,6 +157,16 @@ window.__ModuleLoader__.load({
     const YELLOW = "#ffcc00";
     const STORAGE_KEY = "stocking.config.v1";
     const BASE = "/dsh-stock-watch";
+    // 加密货币代码前缀：cr:<BASE>-<QUOTE>（OKX 现货 instId），例如 cr:BTC-USDT
+    const CRYPTO_PREFIX = "cr:";
+    function isCryptoCode(code) {
+      return typeof code === "string" && code.startsWith(CRYPTO_PREFIX);
+    }
+    /** 列表/搜索结果里的代码展示：去掉市场前缀（加密货币去掉 cr:，股票去掉 sh/sz/hk/us） */
+    function displayCode(code) {
+      if (typeof code !== "string") return String(code);
+      return isCryptoCode(code) ? code.slice(CRYPTO_PREFIX.length) : code.replace(/^(sh|sz|hk|us)/i, "");
+    }
     const DEFAULT_GROUPS = [
       { name: "分组1", symbols: [{ code: "sh000001" }, { code: "sz399300" }, { code: "sh601899" }] },
       { name: "分组2", symbols: [] },
@@ -200,7 +210,20 @@ window.__ModuleLoader__.load({
     function formatPrice(p) {
       const n = Number(p);
       if (!Number.isFinite(n)) return "--";
-      return n >= 100 ? n.toFixed(2) : n.toFixed(3);
+      const a = Math.abs(n);
+      if (a >= 100) return n.toFixed(2);
+      if (a >= 1 || a === 0) return n.toFixed(3);
+      if (a >= 0.01) return n.toFixed(4);
+      if (a >= 0.0001) return n.toFixed(6);
+      return n.toFixed(8);
+    }
+
+    function priceFormatOf(sample) {
+      const a = Math.abs(Number(sample));
+      if (!Number.isFinite(a) || a === 0 || a >= 1) return { type: "price", precision: 2, minMove: 0.01 };
+      if (a >= 0.01) return { type: "price", precision: 4, minMove: 0.0001 };
+      if (a >= 0.0001) return { type: "price", precision: 6, minMove: 0.000001 };
+      return { type: "price", precision: 8, minMove: 0.00000001 };
     }
 
     function triggerMeta(t) {
@@ -592,6 +615,13 @@ window.__ModuleLoader__.load({
         const series = seriesRef.current;
         const vol = volRef.current;
         if (!series || !vol) return;
+        if (candles.length > 0) {
+          const pf = priceFormatOf(candles[candles.length - 1].close);
+          series.applyOptions({ priceFormat: pf });
+          for (const ma of maRefs.current || []) {
+            ma.series.applyOptions({ priceFormat: pf });
+          }
+        }
         series.setData(candles.map((c) => ({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close })));
         vol.setData(candles.map((c) => ({ time: c.time, value: c.volume, color: c.close >= c.open ? "rgba(255,20,147,0.35)" : "rgba(0,255,65,0.35)" })));
         for (const ma of maRefs.current || []) {
@@ -677,6 +707,9 @@ window.__ModuleLoader__.load({
           avg.setData([]);
           return;
         }
+        const pf = priceFormatOf(points[points.length - 1].p);
+        line.applyOptions({ priceFormat: pf });
+        avg.applyOptions({ priceFormat: pf });
         line.setData(points.map((pt) => ({ time: pt.t, value: pt.p })));
         let cumV = 0;
         let cumA = 0;
@@ -1573,7 +1606,7 @@ window.__ModuleLoader__.load({
                 onFocus: (e) => e.target.select(),
                 onChange: (e) => {
                   const v = e.target.value;
-                  if (v === "" || /^\d*\.?\d{0,2}$/.test(v)) setTargetEdit({ type, value: v });
+                  if (v === "" || /^\d*\.?\d{0,8}$/.test(v)) setTargetEdit({ type, value: v });
                 },
                 onKeyDown: (e) => {
                   if (e.key === "Enter") commitTargetEdit(type);
@@ -1595,7 +1628,7 @@ window.__ModuleLoader__.load({
               react.createElement("button", { className: "sk-analyze", onClick: () => analyzeStock(), disabled: analyzing }, analyzing ? "📈 分析中…" : "📈 投资研究报告"),
               react.createElement("button", { className: "sk-icon", onClick: () => setExpanded(false), title: "最小化回胶囊" }, "—")),
             react.createElement("div", { className: "sk-detail-info" },
-              react.createElement("span", { className: "sk-detail-name" }, row ? row.name : view.code),
+              react.createElement("span", { className: "sk-detail-name" }, row ? row.name : displayCode(view.code)),
               react.createElement("span", { className: "sk-detail-price", style: { color } }, row && row.live ? formatPrice(row.price) : "--"),
               react.createElement("span", { className: "sk-detail-chg", style: { color } }, row && row.live ? ((row.changePercent >= 0 ? "+" : "") + row.changePercent.toFixed(2) + "%") : ""),
               trig ? react.createElement("span", { className: "sk-detail-trigger", style: { color: trig.c, borderColor: trig.c } }, trig.t) : null),
@@ -1694,7 +1727,7 @@ window.__ModuleLoader__.load({
               return react.createElement("div", { key: row.code, ref: (el) => { if (el) rowRefs.current[row.code] = el; }, className: "sk-row" + (flashBg ? " sk-row-flash" : ""), style: flashBg ? { "--row-flash-bg": flashBg } : undefined, onClick: () => setView({ code: row.code }), title: tip },
                 react.createElement("span", { className: "sk-name" },
                   react.createElement("span", { className: "sk-name-text", style: { color: row.live ? "var(--sk-text)" : FLAT } }, row.name),
-                  react.createElement("span", { className: "sk-code" }, row.code.replace(/^(sh|sz|hk|us)/, ""))),
+                  react.createElement("span", { className: "sk-code" }, displayCode(row.code))),
                 react.createElement(Sparkline, { prices: row.minutes, color }),
                 react.createElement("span", { className: "sk-price", style: { color } }, row.live ? formatPrice(row.price) : "--"),
                 react.createElement("span", { className: "sk-chg", style: { color } }, row.live ? ((row.changePercent >= 0 ? "+" : "") + row.changePercent.toFixed(2) + "%") : ""),
@@ -1729,14 +1762,14 @@ window.__ModuleLoader__.load({
               className: "sk-add-input",
               value: stockQuery,
               autoFocus: true,
-              placeholder: "输入代码或名称搜索…",
+              placeholder: "输入代码/名称（A股/ETF/港股/美股/加密货币）…",
               onChange: (e) => setStockQuery(e.target.value),
               onKeyDown: (e) => { if (e.key === "Escape") setShowAdd(null); },
             }),
             stockResults === null
               ? react.createElement("div", { className: "sk-add-empty" }, "输入代码或名称开始搜索")
               : stockResults.length === 0
-                ? react.createElement("div", { className: "sk-add-empty" }, "未找到匹配的股票")
+                ? react.createElement("div", { className: "sk-add-empty" }, "未找到匹配的标的")
                 : react.createElement("div", { className: "sk-add-results" },
                     stockResults.map((s) => {
                       const inCurrent = (groupsCfg && groupsCfg[groupIndex] && groupsCfg[groupIndex].symbols.some((x) => x.code === s.code)) || false;
@@ -1745,7 +1778,7 @@ window.__ModuleLoader__.load({
                         className: "sk-add-result" + (inCurrent ? " sk-add-result-added" : ""),
                         onClick: () => addStock(s.code, s.name),
                       },
-                        react.createElement("span", { className: "sk-add-result-code" }, s.code.replace(/^(sh|sz|hk|us)/, "")),
+                        react.createElement("span", { className: "sk-add-result-code" }, displayCode(s.code)),
                         react.createElement("span", { className: "sk-add-result-name" }, s.name),
                         inCurrent ? react.createElement("span", { className: "sk-add-result-badge" }, "已添加") : null);
                     }))),
