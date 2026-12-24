@@ -8,13 +8,22 @@
  *   - /dsh-stock-watch/minute   分时详情（分钟点 + 昨收）
  *
  * 浏览器端（client.js）通过 fetch 消费这些路由。
- * 数据源与原 stocking CLI 的 market.ts 同源：腾讯财经 web.ifzq.gtimg.cn。
+ * 数据源：A 股 / ETF / 港股（腾讯财经，proxy.finance.qq.com 与 web.ifzq.gtimg.cn 回退）、
+ * 美股（东方财富，见 usstock.js）、加密货币（OKX 现货，见 crypto.js）。
  */
 import { homedir } from "node:os";
 import { readFile } from "node:fs/promises";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  isCryptoCode,
+  fetchCryptoQuote,
+  fetchCryptoKline,
+  fetchCryptoMinute,
+  searchCrypto,
+} from "./crypto.js";
+import { isUSCode, seedUSSecid, fetchUSQuote, fetchUSKline, fetchUSMinute } from "./usstock.js";
 
 const name = "dsh-stock-watch";
 /** Required services: webServer（HTTP 路由）。 */
@@ -109,7 +118,8 @@ const FAN_PROMPTS = {
 每项一句话，总字数控制在150字以内。`,
 };
 
-const MINUTE_API = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={code}&r=0.1";
+const MINUTE_API_HOSTS = ["https://proxy.finance.qq.com/ifzqgtimg", "https://web.ifzq.gtimg.cn"];
+const MINUTE_API_PATH = "/appstock/app/minute/query?code={code}&r=0.1";
 const KLINE_API = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},{period},,,{count},qfq";
 
 const DEFAULT_GROUPS = [
@@ -252,9 +262,17 @@ async function fetchSmartbox(needle) {
       const type = f[4];
       // 保留港股正股（GP） + 全市场 ETF（含港股 ETF、新上市基金）；过滤衍生品（QZ/KJ）与 A 股/LOF/分级/FD 等（避免搜索结果过杂）
       const m = f[0].toLowerCase();
-      if (code && m === "hk" && type === "GP") {
+      if (!code) continue;
+      if (m === "hk" && type === "GP") {
         rows.push({ code: m + code, name });
-      } else if (code && (m === "sh" || m === "sz" || m === "us") && type === "ETF") {
+      } else if (m === "us" && (type === "GP" || type === "ETF")) {
+        const dot = code.lastIndexOf(".");
+        const maybeSuffix = dot > 0 ? code.slice(dot + 1).toUpperCase() : "";
+        const hasExSuffix = maybeSuffix === "OQ" || maybeSuffix === "N" || maybeSuffix === "AM";
+        const ticker = (hasExSuffix ? code.slice(0, dot) : code).toUpperCase();
+        if (hasExSuffix) seedUSSecid(ticker, maybeSuffix);
+        rows.push({ code: "us" + ticker, name });
+      } else if ((m === "sh" || m === "sz") && type === "ETF") {
         rows.push({ code: m + code, name });
       }
     }
@@ -314,6 +332,19 @@ async function fetchJson(url) {
   return res.json();
 }
 
+/** 分时/快照接口：多 host 依次回退 */
+async function fetchMinuteJson(apiCode) {
+  let lastError = null;
+  for (const host of MINUTE_API_HOSTS) {
+    try {
+      return await fetchJson(host + MINUTE_API_PATH.replace("{code}", apiCode));
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError ?? new Error("分时接口不可用");
+}
+
 /** 解析单只股票的分钟接口响应（快照 + 可选分时价格） */
 function parseMinuteJson(code, json, includeMinutes) {
   if (!json || json.code !== 0) return { quote: null, prices: [] };
@@ -355,7 +386,7 @@ function parseMinuteJson(code, json, includeMinutes) {
 
 async function fetchQuoteResult(symbol, includeMinutes) {
   try {
-    const json = await fetchJson(MINUTE_API.replace("{code}", normalizeApiCode(symbol.code)));
+    const json = await fetchMinuteJson(normalizeApiCode(symbol.code));
     return parseMinuteJson(symbol.code, json, includeMinutes);
   } catch {
     return { quote: null, prices: [] };
@@ -421,7 +452,7 @@ async function fetchKline(code, period, refPrice) {
 async function fetchMinuteDetail(code) {
   const apiCode = normalizeApiCode(code);
   try {
-    const json = await fetchJson(MINUTE_API.replace("{code}", apiCode));
+    const json = await fetchMinuteJson(apiCode);
     if (!json || json.code !== 0) return { date: null, prevClose: null, points: [], error: "接口返回异常" };
     const sd = json.data && json.data[apiCode];
     if (!sd || !sd.data) return { date: null, prevClose: null, points: [], error: "无分时数据" };
@@ -497,7 +528,7 @@ function apply(ctx) {
     sendJson(res, 200, { groups: loaded.groups, source: loaded.source, path: loaded.path });
   });
 
-  // 添加股票搜索：A 股本地池 + ETF 本地池 + 港股本地池 + 腾讯 smartbox 港股/ETF 补充
+  // 添加股票搜索：A 股本地池 + ETF 本地池 + 港股本地池 + 腾讯 smartbox（港股/美股/ETF）+ OKX 加密货币
   register("/dsh-stock-watch/stocks", async (req, res) => {
     const needle = (queryOf(req).get("q") ?? "").trim();
     if (!needle) {
@@ -524,10 +555,13 @@ function apply(ctx) {
     if (rows.length < 50) {
       for (const s of hklist) { pushMatch(s); if (rows.length >= 50) break; }
     }
-    // 仍不足 50 条时，联调 smartbox 补充港股正股 + 全市场 ETF
+    // 仍不足 50 条时，并行联调 smartbox（港股/美股/ETF）+ OKX 加密货币（USDT 现货对）
     if (rows.length < 50) {
-      const smart = await fetchSmartbox(needle);
-      for (const s of smart) {
+      const [smart, coins] = await Promise.all([
+        fetchSmartbox(needle).catch(() => []),
+        searchCrypto(needle, 50).catch(() => []),
+      ]);
+      for (const s of [...smart, ...coins]) {
         if (seen.has(s.code)) continue;
         seen.add(s.code);
         rows.push(s);
@@ -558,7 +592,12 @@ function apply(ctx) {
       const safeIdx = groups.length > 0 ? Math.min(groupIndex, groups.length - 1) : 0;
       const group = groups[safeIdx] || groups[0] || null;
       const symbols = group ? group.symbols : [];
-      const results = await Promise.all(symbols.map((s) => fetchQuoteResult(s, includeMinutes)));
+      const results = await Promise.all(symbols.map((s) =>
+        isCryptoCode(s.code)
+          ? fetchCryptoQuote(s.code, includeMinutes)
+          : isUSCode(s.code)
+            ? fetchUSQuote(s.code, includeMinutes)
+            : fetchQuoteResult(s, includeMinutes)));
       const rows = [];
       let live = 0;
       let firstError = null;
@@ -569,7 +608,7 @@ function apply(ctx) {
         const q2 = parsed.quote;
         const row = {
           code: sym.code,
-          name: q2 ? q2.name : sym.name || sym.code,
+          name: (q2 && q2.name) ? q2.name : (sym.name || sym.code),
           trigger: "none",
           live: false,
         };
@@ -614,7 +653,11 @@ function apply(ctx) {
       sendJson(res, 400, { code, period, candles: [], error: "缺少股票代码", updatedAt: Date.now() });
       return;
     }
-    const result = await fetchKline(code, period, refPrice);
+    const result = isCryptoCode(code)
+      ? await fetchCryptoKline(code, period)
+      : isUSCode(code)
+        ? await fetchUSKline(code, period)
+        : await fetchKline(code, period, refPrice);
     sendJson(res, 200, { code, period, candles: result.candles, error: result.error, updatedAt: Date.now() });
   });
 
@@ -625,7 +668,11 @@ function apply(ctx) {
       sendJson(res, 400, { code, date: null, prevClose: null, points: [], error: "缺少股票代码", updatedAt: Date.now() });
       return;
     }
-    const result = await fetchMinuteDetail(code);
+    const result = isCryptoCode(code)
+      ? await fetchCryptoMinute(code)
+      : isUSCode(code)
+        ? await fetchUSMinute(code)
+        : await fetchMinuteDetail(code);
     sendJson(res, 200, {
       code,
       date: result.date,
